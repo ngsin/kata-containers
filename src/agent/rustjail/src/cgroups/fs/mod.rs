@@ -83,7 +83,25 @@ macro_rules! set_resource {
 
 impl CgroupManager for Manager {
     fn apply(&self, pid: pid_t) -> Result<()> {
-        self.cgroup.add_task_by_tgid(CgroupPid::from(pid as u64))?;
+        // With cgroup v2 nesting (Docker-in-Docker or systemd), processes must be
+        // added to a subcgroup instead of the root cgroup to satisfy the
+        // "no internal processes" constraint. This allows proper cgroup delegation.
+        let subcgroup = self.subcgroup();
+        
+        if subcgroup != "/" {
+            // Cgroup v2 nesting detected: add process to the init subcgroup
+            // Strip leading/trailing slashes to build the correct path
+            let subcgroup_name = subcgroup.trim_matches('/');
+            let subcgroup_path = format!("{}/{}", 
+                self.cpath.trim_start_matches('/'), 
+                subcgroup_name
+            );
+            let init_cgroup = new_cgroup(cgroups::hierarchies::auto(), &subcgroup_path)?;
+            init_cgroup.add_task_by_tgid(CgroupPid::from(pid as u64))?;
+        } else {
+            // Normal case: add process to the main cgroup
+            self.cgroup.add_task_by_tgid(CgroupPid::from(pid as u64))?;
+        }
         Ok(())
     }
 
@@ -1168,20 +1186,30 @@ impl Manager {
     }
 
     pub fn subcgroup(&self) -> &str {
-        // Check if we're in a Docker-in-Docker setup by verifying:
-        // 1. We're using cgroups v2 (which restricts direct process control)
-        // 2. An "init" subdirectory exists (used by DinD for process delegation)
-        let is_dind = cgroups::hierarchies::is_cgroup2_unified_mode()
-            && cgroups::hierarchies::auto()
-                .root()
-                .join(&self.cpath)
-                .join("init")
-                .exists();
-        if is_dind {
-            "/init/"
-        } else {
-            "/"
+        // Check if we're using cgroups v2 with nesting enabled.
+        // Cgroup v2 enforces "no internal processes" rule, requiring processes
+        // to be in leaf cgroups. Both Docker-in-Docker and systemd move init
+        // processes to subcgroups for proper delegation.
+        if !cgroups::hierarchies::is_cgroup2_unified_mode() {
+            return "/";
         }
+
+        let root = cgroups::hierarchies::auto().root();
+        let base_path = root.join(&self.cpath);
+
+        // Check for Docker-in-Docker init directory
+        if base_path.join("init").exists() {
+            return "/init/";
+        }
+
+        // Check for systemd init.scope directory
+        // systemd uses "init.scope" as a fixed delegate subcgroup name
+        if base_path.join("init.scope").exists() {
+            return "/init.scope/";
+        }
+
+        // Default: no nesting, use root cgroup
+        "/"
     }
 
     fn get_paths_and_mounts(
