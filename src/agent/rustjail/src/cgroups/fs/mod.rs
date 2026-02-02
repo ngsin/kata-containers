@@ -96,10 +96,20 @@ impl CgroupManager for Manager {
                 self.cpath.trim_start_matches('/'), 
                 subcgroup_name
             );
+            let root = cgroups::hierarchies::auto().root();
+            let absolute_path = root.join(&subcgroup_path);
+            debug!(sl!(), "apply cgroup - pid: {}, subcgroup: {}, absolute_path: {:?}", 
+                   pid, subcgroup_path, absolute_path);
+            
             let init_cgroup = new_cgroup(cgroups::hierarchies::auto(), &subcgroup_path)?;
             init_cgroup.add_task_by_tgid(CgroupPid::from(pid as u64))?;
         } else {
             // Normal case: add process to the main cgroup
+            let root = cgroups::hierarchies::auto().root();
+            let absolute_path = root.join(&self.cpath);
+            debug!(sl!(), "apply cgroup - pid: {}, cpath: {}, absolute_path: {:?}", 
+                   pid, self.cpath, absolute_path);
+            
             self.cgroup.add_task_by_tgid(CgroupPid::from(pid as u64))?;
         }
         Ok(())
@@ -1196,19 +1206,25 @@ impl Manager {
 
         let root = cgroups::hierarchies::auto().root();
         let base_path = root.join(&self.cpath);
+        
+        debug!(sl!(), "subcgroup detection - base_path: {:?}, cpath: {}", 
+               base_path, self.cpath);
 
         // Check for Docker-in-Docker init directory
         if base_path.join("init").exists() {
+            debug!(sl!(), "subcgroup detected: /init/ (Docker-in-Docker)");
             return "/init/";
         }
 
         // Check for systemd init.scope directory
         // systemd uses "init.scope" as a fixed delegate subcgroup name
         if base_path.join("init.scope").exists() {
+            debug!(sl!(), "subcgroup detected: /init.scope/ (systemd)");
             return "/init.scope/";
         }
 
         // Default: no nesting, use root cgroup
+        debug!(sl!(), "subcgroup detected: / (no nesting)");
         "/"
     }
 
